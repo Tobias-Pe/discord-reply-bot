@@ -1,27 +1,67 @@
 package cache
 
 import (
-	"github.com/Tobias-Pe/discord-reply-bot/internal/logger"
+	"context"
+	"slices"
+	"sync"
+
 	"github.com/Tobias-Pe/discord-reply-bot/internal/models"
-	"github.com/Tobias-Pe/discord-reply-bot/internal/storage"
+	"go.uber.org/zap"
 )
 
-var cacheNeedsUpdate = true
-var cachedKeys []models.MessageMatch
-
-func GetAllKeys() ([]models.MessageMatch, error) {
-	var err error
-	if cacheNeedsUpdate {
-		cachedKeys, err = storage.GetAllKeys()
-		if err == nil {
-			cacheNeedsUpdate = false
-			logger.Logger.Debug("Cache Updated")
-		}
-	}
-	return cachedKeys, err
+type KeyFetcher interface {
+	GetAllKeys(ctx context.Context) ([]models.MessageMatch, error)
 }
 
-func InvalidateKeyCache() {
-	cacheNeedsUpdate = true
-	logger.Logger.Debug("Cache Invalidated")
+type KeyCache struct {
+	mu          sync.RWMutex
+	needsUpdate bool
+	cachedKeys  []models.MessageMatch
+	fetcher     KeyFetcher
+	logger      *zap.SugaredLogger
+}
+
+func NewKeyCache(fetcher KeyFetcher, log *zap.SugaredLogger) *KeyCache {
+	if log == nil {
+		log = zap.NewNop().Sugar()
+	}
+	return &KeyCache{
+		needsUpdate: true,
+		fetcher:     fetcher,
+		logger:      log,
+	}
+}
+
+func (c *KeyCache) GetAllKeys(ctx context.Context) ([]models.MessageMatch, error) {
+	c.mu.RLock()
+	if !c.needsUpdate {
+		result := slices.Clone(c.cachedKeys)
+		c.mu.RUnlock()
+		return result, nil
+	}
+	c.mu.RUnlock()
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if !c.needsUpdate {
+		return slices.Clone(c.cachedKeys), nil
+	}
+
+	keys, err := c.fetcher.GetAllKeys(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	c.cachedKeys = keys
+	c.needsUpdate = false
+	c.logger.Debug("Cache Updated")
+	return slices.Clone(c.cachedKeys), nil
+}
+
+func (c *KeyCache) Invalidate() {
+	c.mu.Lock()
+	c.needsUpdate = true
+	c.mu.Unlock()
+	c.logger.Debug("Cache Invalidated")
 }

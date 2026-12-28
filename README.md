@@ -27,6 +27,8 @@ Additionally, the bot provides a convenient feature where it suggests the last 1
 
 ## 🛠️ Installation and Configuration
 
+> **Discord Developer Portal:** Under **Bot -> Privileged Gateway Intents**, enable **Message Content Intent** so the bot can read guild message text for auto-replies.
+
 ### Using Docker Compose
 
 1. Clone the repository: `git clone https://github.com/Tobias-Pe/discord-reply-bot.git`
@@ -36,17 +38,17 @@ Additionally, the bot provides a convenient feature where it suggests the last 1
     ```
     DISCORD_BOT_TOKEN=YOUR_DISCORD_BOT_TOKEN
     DISCORD_GUILD_ID=YOUR_DISCORD_GUILD_ID
-    REDIS_URL=YOUR_REDIS_URL
+    REDIS_URL=redis:6379
     ```
-    Replace `YOUR_DISCORD_BOT_TOKEN`, `YOUR_DISCORD_GUILD_ID`, and `YOUR_REDIS_URL` with appropriate values.
+    Replace `YOUR_DISCORD_BOT_TOKEN` and `YOUR_DISCORD_GUILD_ID` (leave empty to register commands globally) with appropriate values.
 
-4. Deploy the bot using Docker Compose: `docker-compose up -d`
+4. Deploy the bot using Docker Compose: `docker compose up -d`
 
 ### Standalone Launch
 
 1. Clone the repository: `git clone https://github.com/Tobias-Pe/discord-reply-bot.git`
 2. Navigate to the project folder: `cd discord-reply-bot`
-3. Build the bot: `go build -o bot`
+3. Build the bot: `go build -o bot ./cmd`
 4. Run the bot with the necessary arguments:
 
     ```bash

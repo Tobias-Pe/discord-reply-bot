@@ -1,188 +1,136 @@
 package storage
 
 import (
+	"context"
+	"slices"
+	"testing"
+
 	"github.com/Tobias-Pe/discord-reply-bot/internal/models"
 	"github.com/alicebob/miniredis/v2"
-	"reflect"
-	"testing"
 )
 
-func TestAddElement(t *testing.T) {
+func newTestClient(t *testing.T) (*miniredis.Miniredis, *Client) {
+	t.Helper()
 	server := miniredis.RunT(t)
-	InitClient(server.Addr())
-
-	type args struct {
-		key   models.MessageMatch
-		value string
-	}
-	tests := []struct {
-		name    string
-		args    args
-		wantErr bool
-	}{
-		{name: "Normal adding of a key-value", args: struct {
-			key   models.MessageMatch
-			value string
-		}{key: models.MessageMatch{
-			Message:      "Init",
-			IsExactMatch: false,
-		}, value: "Hello World"}, wantErr: false},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if err := AddElement(tt.args.key, tt.args.value); (err != nil) != tt.wantErr {
-				t.Errorf("AddElement() error = %v, wantErr %v", err, tt.wantErr)
-			}
-		})
-	}
-}
-
-func TestCheckConnection(t *testing.T) {
-	server := miniredis.RunT(t)
-	InitClient(server.Addr())
-
-	tests := []struct {
-		name    string
-		wantErr bool
-	}{
-		{name: "Check current connection to test redis", wantErr: false},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if err := CheckConnection(); (err != nil) != tt.wantErr {
-				t.Errorf("CheckConnection() error = %v, wantErr %v", err, tt.wantErr)
-			}
-		})
-	}
-}
-
-func TestGetAll(t *testing.T) {
-	server := miniredis.RunT(t)
-	InitClient(server.Addr())
-
-	testKey, testValue1 := addElement(t, false, "a", "b")
-	_, testValue2 := addElement(t, false, "a", "b2")
-	_, _ = addElement(t, true, "a", "b")
-
-	type args struct {
-		key models.MessageMatch
-	}
-	tests := []struct {
-		name    string
-		args    args
-		want    []string
-		wantErr bool
-	}{
-		{name: "Get pretest added val", args: struct{ key models.MessageMatch }{key: testKey}, want: []string{testValue1, testValue2}, wantErr: false},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got, err := GetAll(tt.args.key)
-			if (err != nil) != tt.wantErr {
-				t.Errorf("GetAll() error = %v, wantErr %v", err, tt.wantErr)
-				return
-			}
-			if !reflect.DeepEqual(got, tt.want) {
-				t.Errorf("GetAll() got = %v, want %v", got, tt.want)
-			}
-		})
-	}
-}
-
-func TestGetAllKeys(t *testing.T) {
-	server := miniredis.RunT(t)
-	InitClient(server.Addr())
-
-	testKey, _ := addElement(t, false, "a", "b")
-	testKey2, _ := addElement(t, true, "a", "b")
-
-	tests := []struct {
-		name    string
-		want    []models.MessageMatch
-		wantErr bool
-	}{
-		{
-			name:    "Get pretest added key",
-			want:    []models.MessageMatch{testKey, testKey2},
-			wantErr: false,
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got, err := GetAllKeys()
-			if (err != nil) != tt.wantErr {
-				t.Errorf("GetAllKeys() error = %v, wantErr %v", err, tt.wantErr)
-				return
-			}
-			if !reflect.DeepEqual(got, tt.want) {
-				t.Errorf("GetAllKeys() got = %v, want %v", got, tt.want)
-			}
-		})
-	}
-}
-
-func TestInitClient(t *testing.T) {
-	server := miniredis.RunT(t)
-
-	type args struct {
-		redisUrl string
-	}
-	tests := []struct {
-		name    string
-		args    args
-		wantErr bool
-	}{
-		{name: "Normal init", args: struct{ redisUrl string }{redisUrl: server.Addr()}, wantErr: false},
-		{name: "Fail init", args: struct{ redisUrl string }{redisUrl: "foo"}, wantErr: true},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			InitClient(tt.args.redisUrl)
-			err := CheckConnection()
-			if (err != nil) != tt.wantErr {
-				t.Errorf("InitClient() error = %v", err)
-				return
-			}
-		})
-	}
-}
-
-func TestRemoveElement(t *testing.T) {
-	server := miniredis.RunT(t)
-	InitClient(server.Addr())
-
-	testKey, testValue := addElement(t, false, "a", "b")
-
-	type args struct {
-		key   models.MessageMatch
-		value string
-	}
-	tests := []struct {
-		name    string
-		args    args
-		wantErr bool
-	}{
-		{name: "Normal removal", args: struct {
-			key   models.MessageMatch
-			value string
-		}{key: testKey, value: testValue}, wantErr: false},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if err := RemoveElement(tt.args.key, tt.args.value); (err != nil) != tt.wantErr {
-				t.Errorf("RemoveElement() error = %v, wantErr %v", err, tt.wantErr)
-			}
-		})
-	}
-}
-
-func addElement(t *testing.T, isExact bool, message, reply string) (models.MessageMatch, string) {
-	testKey := models.MessageMatch{Message: message, IsExactMatch: isExact}
-	testValue := reply
-	err := AddElement(testKey, testValue)
+	client, err := NewClient(server.Addr(), nil)
 	if err != nil {
-		t.Errorf("Setup of test didnt work: %v", err)
+		t.Fatalf("NewClient() unexpected error: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = client.Close()
+	})
+	return server, client
+}
+
+func TestNewClientAndConnection(t *testing.T) {
+	server := miniredis.RunT(t)
+	ctx := context.Background()
+
+	tests := []struct {
+		name        string
+		redisURL    string
+		wantInitErr bool
+		wantPingErr bool
+	}{
+		{name: "Host port address", redisURL: server.Addr(), wantInitErr: false, wantPingErr: false},
+		{name: "Redis URL format", redisURL: "redis://" + server.Addr() + "/0", wantInitErr: false, wantPingErr: false},
+		{name: "Invalid Redis URL", redisURL: "redis://:bad%zz@localhost:6379", wantInitErr: true},
+		{name: "Unreachable address", redisURL: "127.0.0.1:1", wantInitErr: false, wantPingErr: true},
 	}
 
-	return testKey, testValue
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			client, err := NewClient(tt.redisURL, nil)
+			if (err != nil) != tt.wantInitErr {
+				t.Fatalf("NewClient() error = %v, wantInitErr %v", err, tt.wantInitErr)
+			}
+			if err != nil {
+				return
+			}
+			defer func() { _ = client.Close() }()
+
+			if err := client.CheckConnection(ctx); (err != nil) != tt.wantPingErr {
+				t.Errorf("CheckConnection() error = %v, wantPingErr %v", err, tt.wantPingErr)
+			}
+		})
+	}
+}
+
+func TestAddGetRemoveRename(t *testing.T) {
+	_, client := newTestClient(t)
+	ctx := context.Background()
+
+	key := models.MessageMatch{Message: "hello", IsExactMatch: false}
+	if err := client.AddElement(ctx, key, "Hi there"); err != nil {
+		t.Fatalf("AddElement() error = %v", err)
+	}
+	if err := client.AddElement(ctx, key, "Hey!"); err != nil {
+		t.Fatalf("AddElement() error = %v", err)
+	}
+
+	got, err := client.GetAll(ctx, key)
+	if err != nil {
+		t.Fatalf("GetAll() error = %v", err)
+	}
+	slices.Sort(got)
+	want := []string{"Hey!", "Hi there"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("GetAll() = %v, want %v", got, want)
+	}
+
+	newKey := models.MessageMatch{Message: "greetings", IsExactMatch: false}
+	if err := client.RenameKey(ctx, key, newKey); err != nil {
+		t.Fatalf("RenameKey() error = %v", err)
+	}
+
+	if err := client.RemoveElement(ctx, newKey, "Hey!"); err != nil {
+		t.Fatalf("RemoveElement() error = %v", err)
+	}
+	got, err = client.GetAll(ctx, newKey)
+	if err != nil {
+		t.Fatalf("GetAll() after remove error = %v", err)
+	}
+	if !slices.Equal(got, []string{"Hi there"}) {
+		t.Fatalf("GetAll() after remove = %v, want [Hi there]", got)
+	}
+
+	if err := client.RemoveKey(ctx, newKey); err != nil {
+		t.Fatalf("RemoveKey() error = %v", err)
+	}
+	got, err = client.GetAll(ctx, newKey)
+	if err != nil {
+		t.Fatalf("GetAll() after RemoveKey error = %v", err)
+	}
+	if len(got) != 0 {
+		t.Fatalf("expected empty replies after RemoveKey, got %v", got)
+	}
+}
+
+func TestGetAllKeysSkipsInvalidKeys(t *testing.T) {
+	server, client := newTestClient(t)
+	ctx := context.Background()
+
+	key1 := models.MessageMatch{Message: "a", IsExactMatch: false}
+	key2 := models.MessageMatch{Message: "a", IsExactMatch: true}
+	if err := client.AddElement(ctx, key1, "b"); err != nil {
+		t.Fatalf("AddElement() error = %v", err)
+	}
+	if err := client.AddElement(ctx, key2, "b"); err != nil {
+		t.Fatalf("AddElement() error = %v", err)
+	}
+	// Insert an unrelated non-JSON key into Redis DB 0.
+	if err := server.Set("unrelated-key", "value"); err != nil {
+		t.Fatalf("miniredis Set() error = %v", err)
+	}
+
+	got, err := client.GetAllKeys(ctx)
+	if err != nil {
+		t.Fatalf("GetAllKeys() error = %v", err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("GetAllKeys() returned %d keys (%v), want 2", len(got), got)
+	}
+	if !slices.Contains(got, key1) || !slices.Contains(got, key2) {
+		t.Errorf("GetAllKeys() = %v, missing expected keys", got)
+	}
 }
