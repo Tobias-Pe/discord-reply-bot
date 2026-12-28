@@ -3,37 +3,93 @@ package storage
 import (
 	"context"
 	"encoding/json"
+	"strings"
+	"time"
+
 	"github.com/Tobias-Pe/discord-reply-bot/internal/models"
 	"github.com/redis/go-redis/v9"
+	"go.uber.org/zap"
 )
 
-var client *redis.Client
+const defaultTimeout = 5 * time.Second
 
-func InitClient(redisUrl string) {
-	client = redis.NewClient(&redis.Options{
-		Addr:     redisUrl,
-		Password: "", // no password set
-		DB:       0,  // use default DB
-	})
+type Store interface {
+	CheckConnection(ctx context.Context) error
+	AddElement(ctx context.Context, key models.MessageMatch, value string) error
+	RenameKey(ctx context.Context, key models.MessageMatch, newKey models.MessageMatch) error
+	RemoveElement(ctx context.Context, key models.MessageMatch, value string) error
+	RemoveKey(ctx context.Context, key models.MessageMatch) error
+	GetAll(ctx context.Context, key models.MessageMatch) ([]string, error)
+	GetAllKeys(ctx context.Context) ([]models.MessageMatch, error)
+	Close() error
 }
 
-func CheckConnection() error {
-	return client.Ping(context.Background()).Err()
+type Client struct {
+	rdb    *redis.Client
+	logger *zap.SugaredLogger
 }
 
-func AddElement(key models.MessageMatch, value string) error {
-	ctx := context.Background()
+func NewClient(redisURL string, log *zap.SugaredLogger) (*Client, error) {
+	if log == nil {
+		log = zap.NewNop().Sugar()
+	}
+
+	var opts *redis.Options
+	if strings.HasPrefix(redisURL, "redis://") || strings.HasPrefix(redisURL, "rediss://") {
+		parsed, err := redis.ParseURL(redisURL)
+		if err != nil {
+			return nil, err
+		}
+		opts = parsed
+	} else {
+		opts = &redis.Options{
+			Addr:     redisURL,
+			Password: "", // no password set
+			DB:       0,  // use default DB
+		}
+	}
+
+	return &Client{
+		rdb:    redis.NewClient(opts),
+		logger: log,
+	}, nil
+}
+
+func withTimeout(ctx context.Context) (context.Context, context.CancelFunc) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if _, hasDeadline := ctx.Deadline(); hasDeadline {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(ctx, defaultTimeout)
+}
+
+func (c *Client) Close() error {
+	return c.rdb.Close()
+}
+
+func (c *Client) CheckConnection(ctx context.Context) error {
+	ctx, cancel := withTimeout(ctx)
+	defer cancel()
+	return c.rdb.Ping(ctx).Err()
+}
+
+func (c *Client) AddElement(ctx context.Context, key models.MessageMatch, value string) error {
+	ctx, cancel := withTimeout(ctx)
+	defer cancel()
 
 	marshal, err := json.Marshal(key)
 	if err != nil {
 		return err
 	}
 
-	return client.SAdd(ctx, string(marshal), value).Err()
+	return c.rdb.SAdd(ctx, string(marshal), value).Err()
 }
 
-func RenameKey(key models.MessageMatch, newKey models.MessageMatch) error {
-	ctx := context.Background()
+func (c *Client) RenameKey(ctx context.Context, key models.MessageMatch, newKey models.MessageMatch) error {
+	ctx, cancel := withTimeout(ctx)
+	defer cancel()
 
 	marshal, err := json.Marshal(key)
 	if err != nil {
@@ -45,59 +101,74 @@ func RenameKey(key models.MessageMatch, newKey models.MessageMatch) error {
 		return err
 	}
 
-	return client.Rename(ctx, string(marshal), string(newMarshal)).Err()
+	return c.rdb.Rename(ctx, string(marshal), string(newMarshal)).Err()
 }
 
-func RemoveElement(key models.MessageMatch, value string) error {
-	ctx := context.Background()
+func (c *Client) RemoveElement(ctx context.Context, key models.MessageMatch, value string) error {
+	ctx, cancel := withTimeout(ctx)
+	defer cancel()
 
 	marshal, err := json.Marshal(key)
 	if err != nil {
 		return err
 	}
 
-	return client.SRem(ctx, string(marshal), value).Err()
+	return c.rdb.SRem(ctx, string(marshal), value).Err()
 }
 
-func RemoveKey(key models.MessageMatch) error {
-	ctx := context.Background()
+func (c *Client) RemoveKey(ctx context.Context, key models.MessageMatch) error {
+	ctx, cancel := withTimeout(ctx)
+	defer cancel()
 
 	marshal, err := json.Marshal(key)
 	if err != nil {
 		return err
 	}
 
-	return client.Del(ctx, string(marshal)).Err()
+	return c.rdb.Del(ctx, string(marshal)).Err()
 }
 
-func GetAll(key models.MessageMatch) ([]string, error) {
-	ctx := context.Background()
+func (c *Client) GetAll(ctx context.Context, key models.MessageMatch) ([]string, error) {
+	ctx, cancel := withTimeout(ctx)
+	defer cancel()
 
 	marshal, err := json.Marshal(key)
 	if err != nil {
 		return nil, err
 	}
 
-	return client.SMembers(ctx, string(marshal)).Result()
+	return c.rdb.SMembers(ctx, string(marshal)).Result()
 }
 
-func GetAllKeys() ([]models.MessageMatch, error) {
-	ctx := context.Background()
+func (c *Client) GetAllKeys(ctx context.Context) ([]models.MessageMatch, error) {
+	ctx, cancel := withTimeout(ctx)
+	defer cancel()
 
-	result, err := client.Keys(ctx, "*").Result()
-	if err != nil {
-		return nil, err
-	}
+	var (
+		cursor             uint64
+		allMessageMatchers []models.MessageMatch
+	)
 
-	var allMessageMatchers []models.MessageMatch
-	for _, s := range result {
-		var messageMatch models.MessageMatch
-		err := json.Unmarshal([]byte(s), &messageMatch)
+	for {
+		keys, nextCursor, err := c.rdb.Scan(ctx, cursor, "*", 100).Result()
 		if err != nil {
 			return nil, err
 		}
-		allMessageMatchers = append(allMessageMatchers, messageMatch)
+
+		for _, rawKey := range keys {
+			var messageMatch models.MessageMatch
+			if err := json.Unmarshal([]byte(rawKey), &messageMatch); err != nil {
+				c.logger.Warnw("Skipping unrecognized Redis key", "key", rawKey, "error", err)
+				continue
+			}
+			allMessageMatchers = append(allMessageMatchers, messageMatch)
+		}
+
+		cursor = nextCursor
+		if cursor == 0 {
+			break
+		}
 	}
 
-	return allMessageMatchers, err
+	return allMessageMatchers, nil
 }

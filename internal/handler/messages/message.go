@@ -1,58 +1,92 @@
 package messages
 
 import (
-	"github.com/Tobias-Pe/discord-reply-bot/internal/cache"
-	"github.com/Tobias-Pe/discord-reply-bot/internal/logger"
-	"github.com/Tobias-Pe/discord-reply-bot/internal/models"
-	"github.com/Tobias-Pe/discord-reply-bot/internal/storage"
-	"github.com/bwmarrin/discordgo"
-	"math/rand"
+	"context"
+	"math/rand/v2"
+	"slices"
 	"strings"
+	"sync"
+
+	"github.com/Tobias-Pe/discord-reply-bot/internal/models"
+	"github.com/bwmarrin/discordgo"
+	"go.uber.org/zap"
 )
 
 const messagesToKeepInLastMessages = 10
 
-var lastMessages []string
+type KeyProvider interface {
+	GetAllKeys(ctx context.Context) ([]models.MessageMatch, error)
+}
 
-func MessageCreate(s *discordgo.Session, m *discordgo.MessageCreate) {
+type ReplyStore interface {
+	GetAll(ctx context.Context, key models.MessageMatch) ([]string, error)
+}
+
+type Handler struct {
+	mu           sync.RWMutex
+	lastMessages []string
+	keyProvider  KeyProvider
+	store        ReplyStore
+	logger       *zap.SugaredLogger
+}
+
+func NewHandler(keyProvider KeyProvider, store ReplyStore, log *zap.SugaredLogger) *Handler {
+	if log == nil {
+		log = zap.NewNop().Sugar()
+	}
+	return &Handler{
+		keyProvider: keyProvider,
+		store:       store,
+		logger:      log,
+	}
+}
+
+func (h *Handler) MessageCreate(s *discordgo.Session, m *discordgo.MessageCreate) {
+	if m == nil || m.Author == nil {
+		return
+	}
 
 	// Ignore all messages created by the bot itself
-	// This isn't required in this specific example, but it's a good practice.
-	if m.Author.ID == s.State.User.ID {
+	if s.State != nil && s.State.User != nil && m.Author.ID == s.State.User.ID {
 		return
 	}
 
-	transformedInput := strings.ToLower(strings.TrimSpace(m.Content))
+	transformedInput := models.NormalizeMessage(m.Content)
+	if transformedInput == "" {
+		return
+	}
 
-	updateLastMessages(transformedInput)
+	h.updateLastMessages(transformedInput)
 
-	allKeys, err := cache.GetAllKeys()
-
+	ctx := context.Background()
+	allKeys, err := h.keyProvider.GetAllKeys(ctx)
 	if err != nil {
-		logger.Logger.Warnf("Couldn't fetch all keys %s", err)
+		h.logger.Warnw("Couldn't fetch all keys", "error", err)
 		return
 	}
 
-	possibleResponses := getPossibleResponses(allKeys, transformedInput)
-
-	respondOnDiscord(s, m, possibleResponses)
+	possibleResponses := h.getPossibleResponses(ctx, allKeys, transformedInput)
+	h.respondOnDiscord(s, m, possibleResponses)
 }
 
-func respondOnDiscord(s *discordgo.Session, m *discordgo.MessageCreate, possibleResponses []string) {
-	if possibleResponses != nil && len(possibleResponses) > 0 {
-		randomIndex := rand.Intn(len(possibleResponses))
-		_, _ = s.ChannelMessageSend(m.ChannelID, possibleResponses[randomIndex])
+func (h *Handler) respondOnDiscord(s *discordgo.Session, m *discordgo.MessageCreate, possibleResponses []string) {
+	if len(possibleResponses) == 0 {
+		return
+	}
+	randomIndex := rand.IntN(len(possibleResponses))
+	if _, err := s.ChannelMessageSend(m.ChannelID, possibleResponses[randomIndex]); err != nil {
+		h.logger.Warnw("Couldn't send reply message on Discord", "channelID", m.ChannelID, "error", err)
 	}
 }
 
-func getPossibleResponses(allKeys []models.MessageMatch, transformedInput string) []string {
+func (h *Handler) getPossibleResponses(ctx context.Context, allKeys []models.MessageMatch, transformedInput string) []string {
 	var possibleResponses []string
 	for _, key := range allKeys {
-		if key.IsExactMatch && transformedInput == key.Message || !key.IsExactMatch && strings.Contains(transformedInput, key.Message) {
-			keysResponses, err := storage.GetAll(key)
+		if matchesInput(key, transformedInput) {
+			keysResponses, err := h.store.GetAll(ctx, key)
 			if err != nil {
-				logger.Logger.Warnw("Couldn't fetch all values from Redis", "Error", err, "Key", key)
-				return nil
+				h.logger.Warnw("Couldn't fetch all values from Redis", "error", err, "key", key)
+				continue
 			}
 			possibleResponses = append(possibleResponses, keysResponses...)
 		}
@@ -60,13 +94,28 @@ func getPossibleResponses(allKeys []models.MessageMatch, transformedInput string
 	return possibleResponses
 }
 
-func updateLastMessages(transformedInput string) {
-	lastMessages = append(lastMessages, transformedInput)
-	if len(lastMessages) > messagesToKeepInLastMessages {
-		lastMessages = lastMessages[1:]
+func matchesInput(key models.MessageMatch, transformedInput string) bool {
+	if key.Message == "" {
+		return false
+	}
+	if key.IsExactMatch {
+		return transformedInput == key.Message
+	}
+	return strings.Contains(transformedInput, key.Message)
+}
+
+func (h *Handler) updateLastMessages(transformedInput string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	h.lastMessages = append(h.lastMessages, transformedInput)
+	if len(h.lastMessages) > messagesToKeepInLastMessages {
+		h.lastMessages = h.lastMessages[len(h.lastMessages)-messagesToKeepInLastMessages:]
 	}
 }
 
-func GetLastMessages() []string {
-	return lastMessages
+func (h *Handler) GetLastMessages() []string {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return slices.Clone(h.lastMessages)
 }

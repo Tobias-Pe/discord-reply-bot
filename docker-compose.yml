@@ -2,28 +2,26 @@ services:
   bot:
     build: .
     depends_on:
-      - redis
+      redis:
+        condition: service_healthy
     environment:
       - DISCORD_BOT_TOKEN
       - DISCORD_GUILD_ID
-      - REDIS_URL
-    deploy:
-      restart_policy:
-        condition: on-failure
-        delay: 5s
-        max_attempts: 3
-        window: 10s
+      - REDIS_URL=${REDIS_URL:-redis:6379}
+    restart: unless-stopped
 
   redis:
-      image: "redis:7"
-      environment:
-        - ALLOW_EMPTY_PASSWORD=yes
-      volumes:
-        - redis_data:/data
-      expose:
-        - "6379"
-      ports:
-        - "6379:6379"
+    image: "redis:7-alpine"
+    volumes:
+      - redis_data:/data
+    expose:
+      - "6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    restart: unless-stopped
 
 volumes:
   redis_data:
